@@ -237,6 +237,9 @@ impl super::Instance {
         // VK_KHR_surface
         extensions.push(khr::surface::NAME);
 
+        // Surface-specific presentation timing capability queries. Filtered below.
+        extensions.push(khr::get_surface_capabilities2::NAME);
+
         // Platform-specific WSI extensions
         if cfg!(all(
             unix,

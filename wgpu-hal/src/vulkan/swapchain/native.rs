@@ -1,7 +1,7 @@
 //! Vulkan Surface and Swapchain implementation using native Vulkan surfaces.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::any::Any;
+use core::{any::Any, sync::atomic::{AtomicBool, Ordering}};
 
 use ash::{khr, vk};
 use parking_lot::{Mutex, MutexGuard};
@@ -19,6 +19,7 @@ pub(crate) struct NativeSurface {
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
     instance: Arc<InstanceShared>,
+    present_timing_ext: AtomicBool,
     /// Built from the window's `HWND` (Windows only) to answer the display-HDR
     /// query; `None` for non-Win32 surfaces.
     #[cfg(windows)]
@@ -38,9 +39,14 @@ impl NativeSurface {
             raw,
             functor,
             instance: Arc::clone(&instance.shared),
+            present_timing_ext: AtomicBool::new(false),
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
         }
+    }
+
+    pub(crate) fn set_present_timing_ext_enabled(&self, enabled: bool) {
+        self.present_timing_ext.store(enabled, Ordering::Relaxed);
     }
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
@@ -197,6 +203,12 @@ impl Surface for NativeSurface {
 
         let original_format = device.shared.private_caps.map_texture_format(config.format);
         let mut raw_flags = vk::SwapchainCreateFlagsKHR::empty();
+        let present_timing_ext = self.present_timing_ext.load(Ordering::Relaxed);
+        if present_timing_ext {
+            // VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT (0x40) and
+            // VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR (0x200).
+            raw_flags |= vk::SwapchainCreateFlagsKHR::from_raw(0x240);
+        }
         let mut raw_view_formats: Vec<vk::Format> = vec![];
         if !config.view_formats.is_empty() {
             raw_flags |= vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT;
@@ -299,6 +311,8 @@ impl Surface for NativeSurface {
             next_acquire_index: 0,
             present_semaphores,
             next_present_time: None,
+            present_timing_ext,
+            next_present_timing_ext: None,
         }))
     }
 
@@ -365,6 +379,8 @@ pub(crate) struct NativeSwapchain {
     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
     /// so the VK_GOOGLE_display_timing extension is present.
     next_present_time: Option<vk::PresentTimeGOOGLE>,
+    present_timing_ext: bool,
+    next_present_timing_ext: Option<crate::vulkan::present_timing::PresentTimingRequest>,
 }
 
 impl Drop for NativeSwapchain {
@@ -612,7 +628,13 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
+            crate::vulkan::present_timing::with_present_timing(
+                self.next_present_timing_ext.take(),
+                &vk_info,
+                // SAFETY: acquired image and semaphore ownership are managed
+                // above. The wrapper keeps its timing chain alive for this call.
+                |info| unsafe { self.functor.queue_present(queue.raw, info) },
+            ).map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
                     vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
@@ -645,6 +667,19 @@ impl Swapchain for NativeSwapchain {
 impl NativeSwapchain {
     pub(crate) fn as_raw(&self) -> vk::SwapchainKHR {
         self.raw
+    }
+
+    pub(crate) fn present_timing_ext_enabled(&self) -> bool { self.present_timing_ext }
+
+    pub(crate) fn set_next_present_timing_ext(
+        &mut self,
+        request: crate::vulkan::present_timing::PresentTimingRequest,
+    ) -> bool {
+        if !self.present_timing_ext || request.present_id == 0 || request.stages == 0 {
+            return false;
+        }
+        self.next_present_timing_ext = Some(request);
+        true
     }
 
     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {

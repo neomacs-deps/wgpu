@@ -31,6 +31,7 @@ mod descriptor;
 mod device;
 mod drm;
 mod instance;
+pub mod present_timing;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
@@ -245,6 +246,49 @@ impl Surface {
                 .downcast_ref::<swapchain::NativeSwapchain>()?
                 .as_raw(),
         )
+    }
+
+    /// Enable EXT present-timing flags on subsequently configured native
+    /// swapchains. Returns false for a non-native surface. Existing swapchains
+    /// retain their original flags until reconfigured.
+    ///
+    /// # Safety
+    /// The configuring device must have VK_EXT_present_timing/presentTiming and
+    /// VK_KHR_present_id2/presentId2 enabled. The caller must verify both
+    /// capabilities for this surface before enabling this option.
+    pub unsafe fn set_present_timing_ext_enabled(&self, enabled: bool) -> bool {
+        let Some(native) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() else {
+            return false;
+        };
+        native.set_present_timing_ext_enabled(enabled);
+        true
+    }
+
+    /// Whether the currently configured native swapchain opted into EXT timing.
+    pub fn present_timing_ext_enabled(&self) -> bool {
+        self.swapchain.read().as_ref().and_then(|swapchain|
+            swapchain.as_any().downcast_ref::<swapchain::NativeSwapchain>()
+        ).is_some_and(|native| native.present_timing_ext_enabled())
+    }
+
+    /// Attach one EXT timing request and its KHR present ID to the next actual
+    /// queue presentation. Returns false unless the current native swapchain
+    /// was configured with present timing enabled.
+    ///
+    /// # Safety
+    /// IDs must increase for this swapchain. The requested stages and time
+    /// domain must have been queried as supported for this surface/swapchain.
+    /// The caller must reserve timing-result queue capacity and drain results
+    /// so that this request cannot fill that queue.
+    pub unsafe fn set_next_present_timing_ext(
+        &self,
+        request: present_timing::PresentTimingRequest,
+    ) -> bool {
+        let mut swapchain = self.swapchain.write();
+        let Some(native) = swapchain.as_mut().and_then(|swapchain| {
+            swapchain.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>()
+        }) else { return false };
+        native.set_next_present_timing_ext(request)
     }
 
     /// Set the present timing information which will be used for the next [presentation](crate::Queue::present()) of this surface,
