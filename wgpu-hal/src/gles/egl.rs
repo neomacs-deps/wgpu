@@ -435,6 +435,12 @@ unsafe fn get_platform_display_checked<T: khronos_egl::api::EGL1_5>(
         };
     }
 
+    // Fallback for loaders where `eglGetProcAddress` does not return core EGL
+    // 1.5 entry points. libglvnd, Mesa, and ANGLE all return
+    // `eglGetPlatformDisplay` above; on a non-conformant loader that omits it,
+    // `khronos_egl::Instance::get_platform_display` can still unwrap if the
+    // driver returns `EGL_NO_DISPLAY` with `EGL_SUCCESS`, which Neomacs's
+    // startup `catch_unwind` contains.
     unsafe { egl.get_platform_display(platform, native_display, attrib_list) }
         .map_err(instance_err(label))
 }
