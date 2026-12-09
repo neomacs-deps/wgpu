@@ -397,6 +397,48 @@ fn instance_err<E: core::error::Error + Send + Sync + 'static>(
     move |e| crate::InstanceError::with_source(message.into(), e)
 }
 
+/// Calls `eglGetPlatformDisplay` without triggering `khronos-egl` 6.0.0's
+/// `Err(self.get_error().unwrap())` panic when a vendor (for example NVIDIA's
+/// libglvnd EGL ICD on a non-NVIDIA Wayland/X11 display) returns
+/// `EGL_NO_DISPLAY` while leaving `eglGetError()` at `EGL_SUCCESS`.
+unsafe fn get_platform_display_checked<T: khronos_egl::api::EGL1_5>(
+    egl: &khronos_egl::Instance<T>,
+    platform: khronos_egl::Enum,
+    native_display: khronos_egl::NativeDisplayType,
+    attrib_list: &[khronos_egl::Attrib],
+    label: &str,
+) -> Result<khronos_egl::Display, crate::InstanceError> {
+    if attrib_list.last() != Some(&khronos_egl::ATTRIB_NONE) {
+        return Err(crate::InstanceError::with_source(
+            label.into(),
+            khronos_egl::Error::BadParameter,
+        ));
+    }
+
+    type EglGetPlatformDisplayFn = unsafe extern "system" fn(
+        khronos_egl::Enum,
+        khronos_egl::NativeDisplayType,
+        *const khronos_egl::Attrib,
+    ) -> khronos_egl::EGLDisplay;
+
+    if let Some(proc_addr) = egl.get_proc_address("eglGetPlatformDisplay") {
+        let f: EglGetPlatformDisplayFn = unsafe { core::mem::transmute(proc_addr) };
+        let display = unsafe { f(platform, native_display, attrib_list.as_ptr()) };
+        if display != khronos_egl::NO_DISPLAY {
+            return Ok(unsafe { khronos_egl::Display::from_ptr(display) });
+        }
+        return match egl.get_error() {
+            Some(err) => Err(crate::InstanceError::with_source(label.into(), err)),
+            None => Err(crate::InstanceError::new(format!(
+                "{label}: eglGetPlatformDisplay returned EGL_NO_DISPLAY with EGL_SUCCESS"
+            ))),
+        };
+    }
+
+    unsafe { egl.get_platform_display(platform, native_display, attrib_list) }
+        .map_err(instance_err(label))
+}
+
 impl Inner {
     fn create(
         flags: wgt::InstanceFlags,
@@ -773,13 +815,14 @@ impl crate::Instance for Instance {
                 log::debug!("Using Wayland platform");
                 let display_attributes = [khronos_egl::ATTRIB_NONE];
                 let display = unsafe {
-                    egl.get_platform_display(
+                    get_platform_display_checked(
+                        egl,
                         EGL_PLATFORM_WAYLAND_KHR,
                         wayland_display_handle.display.as_ptr(),
                         &display_attributes,
+                        "failed to get Wayland display",
                     )
-                }
-                .map_err(instance_err("failed to get Wayland display"))?;
+                }?;
                 (display, WindowKind::Wayland)
             }
             (Some(Rdh::Xlib(xlib_display_handle)), Some(egl))
@@ -788,15 +831,16 @@ impl crate::Instance for Instance {
                 log::debug!("Using X11 platform");
                 let display_attributes = [khronos_egl::ATTRIB_NONE];
                 let display = unsafe {
-                    egl.get_platform_display(
+                    get_platform_display_checked(
+                        egl,
                         EGL_PLATFORM_X11_KHR,
                         xlib_display_handle
                             .display
                             .map_or(khronos_egl::DEFAULT_DISPLAY, ptr::NonNull::as_ptr),
                         &display_attributes,
+                        "failed to get X11 display",
                     )
-                }
-                .map_err(instance_err("failed to get X11 display"))?;
+                }?;
                 (display, WindowKind::X11)
             }
             (Some(Rdh::Xlib(xlib_display_handle)), Some(egl))
@@ -811,15 +855,16 @@ impl crate::Instance for Instance {
                     khronos_egl::ATTRIB_NONE,
                 ];
                 let display = unsafe {
-                    egl.get_platform_display(
+                    get_platform_display_checked(
+                        egl,
                         EGL_PLATFORM_ANGLE_ANGLE,
                         xlib_display_handle
                             .display
                             .map_or(khronos_egl::DEFAULT_DISPLAY, ptr::NonNull::as_ptr),
                         &display_attributes,
+                        "failed to get Angle display",
                     )
-                }
-                .map_err(instance_err("failed to get Angle display"))?;
+                }?;
                 (display, WindowKind::AngleX11)
             }
             (Some(Rdh::Xcb(xcb_display_handle)), Some(egl))
@@ -832,15 +877,16 @@ impl crate::Instance for Instance {
                     khronos_egl::ATTRIB_NONE,
                 ];
                 let display = unsafe {
-                    egl.get_platform_display(
+                    get_platform_display_checked(
+                        egl,
                         EGL_PLATFORM_XCB_EXT,
                         xcb_display_handle
                             .connection
                             .map_or(khronos_egl::DEFAULT_DISPLAY, ptr::NonNull::as_ptr),
                         &display_attributes,
+                        "failed to get XCB display",
                     )
-                }
-                .map_err(instance_err("failed to get XCB display"))?;
+                }?;
                 (display, WindowKind::X11)
             }
             x if client_ext_str.contains("EGL_MESA_platform_surfaceless") => {
@@ -854,13 +900,14 @@ impl crate::Instance for Instance {
                 // TODO: This extension is also supported on EGL 1.4 with EGL_EXT_platform_base: https://registry.khronos.org/EGL/extensions/MESA/EGL_MESA_platform_surfaceless.txt
                 let egl = egl1_5.expect("Failed to get EGL 1.5 for surfaceless");
                 let display = unsafe {
-                    egl.get_platform_display(
+                    get_platform_display_checked(
+                        egl,
                         EGL_PLATFORM_SURFACELESS_MESA,
                         khronos_egl::DEFAULT_DISPLAY,
                         &[khronos_egl::ATTRIB_NONE],
+                        "failed to get MESA surfaceless display",
                     )
-                }
-                .map_err(instance_err("failed to get MESA surfaceless display"))?;
+                }?;
                 (display, WindowKind::Unknown)
             }
             x => {
