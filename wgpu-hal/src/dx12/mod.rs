@@ -557,6 +557,8 @@ impl Instance {
             target: SurfaceTarget::Visual(visual.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            hwnd_scaling: Mutex::new(HwndSwapchainScaling::Stretch),
+            background_color: Mutex::new(None),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -576,6 +578,8 @@ impl Instance {
             target: SurfaceTarget::SurfaceHandle(surface_handle),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            hwnd_scaling: Mutex::new(HwndSwapchainScaling::Stretch),
+            background_color: Mutex::new(None),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -594,6 +598,8 @@ impl Instance {
             target: SurfaceTarget::SwapChainPanel(swap_chain_panel.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            hwnd_scaling: Mutex::new(HwndSwapchainScaling::Stretch),
+            background_color: Mutex::new(None),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -631,12 +637,32 @@ enum SurfaceTarget {
     SwapChainPanel(types::ISwapChainPanelNative),
 }
 
+/// Scaling behavior for HWND-backed DXGI flip swapchains (`CreateSwapChainForHwnd`).
+///
+/// Composition targets (`CreateSwapChainForComposition` and
+/// `CreateSwapChainForCompositionSurfaceHandle`) always require
+/// `DXGI_SCALING_STRETCH`, so this setting applies only to
+/// `SurfaceTarget::WndHandle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HwndSwapchainScaling {
+    /// `DXGI_SCALING_STRETCH`: DWM stretches the last presented front buffer
+    /// across the HWND whenever the client rect differs from the back-buffer size.
+    #[default]
+    Stretch,
+    /// `DXGI_SCALING_NONE`: DWM aligns the front buffer 1:1 at the top-left
+    /// (top-right for `WS_EX_LAYOUTRTL`) without scaling and fills uncovered
+    /// client area with the swapchain background color (`IDXGISwapChain1::SetBackgroundColor`).
+    None,
+}
+
 pub struct Surface {
     factory: DxgiFactory,
     factory_media: Option<Dxgi::IDXGIFactoryMedia>,
     target: SurfaceTarget,
     supports_allow_tearing: bool,
     swap_chain: RwLock<Option<SwapChain>>,
+    hwnd_scaling: Mutex<HwndSwapchainScaling>,
+    background_color: Mutex<Option<[f32; 4]>>,
     options: wgt::Dx12BackendOptions,
     /// HDR-info source for HWND-backed targets; `None` for composition /
     /// SwapChainPanel / surface-handle targets, which have no monitor identity.
@@ -655,6 +681,53 @@ impl Surface {
     /// Handle is only valid while the swap chain is alive.
     pub unsafe fn waitable_handle(&self) -> Option<Foundation::HANDLE> {
         self.swap_chain.read().as_ref()?.waitable
+    }
+
+    /// Configure the DXGI scaling mode for HWND-backed swapchains
+    /// (`CreateSwapChainForHwnd`). Must be called before the initial
+    /// `configure` creates the swapchain. Returns `true` for HWND targets and
+    /// `false` for composition targets, where DXGI mandates `DXGI_SCALING_STRETCH`.
+    pub fn set_hwnd_scaling(&self, scaling: HwndSwapchainScaling) -> bool {
+        if !matches!(self.target, SurfaceTarget::WndHandle(_)) {
+            return false;
+        }
+        *self.hwnd_scaling.lock() = scaling;
+        true
+    }
+
+    /// Set the DXGI swapchain background color (`IDXGISwapChain1::SetBackgroundColor`),
+    /// used by DWM to fill uncovered client area when `HwndSwapchainScaling::None`
+    /// is active. Non-finite inputs are rejected; finite components are clamped
+    /// to `0.0..=1.0`. Applied both immediately (when a swapchain already exists,
+    /// taking effect on the next `Present1`) and when a new swapchain is created.
+    pub fn set_background_color(&self, rgba: [f32; 4]) -> bool {
+        if !rgba.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let clamped = [
+            rgba[0].clamp(0.0, 1.0),
+            rgba[1].clamp(0.0, 1.0),
+            rgba[2].clamp(0.0, 1.0),
+            rgba[3].clamp(0.0, 1.0),
+        ];
+        *self.background_color.lock() = Some(clamped);
+        let guard = self.swap_chain.read();
+        let Some(sc) = guard.as_ref() else {
+            return true;
+        };
+        let color = Dxgi::DXGI_RGBA {
+            r: clamped[0],
+            g: clamped[1],
+            b: clamped[2],
+            a: clamped[3],
+        };
+        match unsafe { sc.raw.SetBackgroundColor(&color) } {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("IDXGISwapChain1::SetBackgroundColor failed: {err}");
+                false
+            }
+        }
     }
 }
 
@@ -1520,6 +1593,16 @@ impl crate::Surface for Surface {
                 raw
             }
             None => {
+                let scaling = match self.target {
+                    SurfaceTarget::WndHandle(_) => match *self.hwnd_scaling.lock() {
+                        HwndSwapchainScaling::Stretch => Dxgi::DXGI_SCALING_STRETCH,
+                        HwndSwapchainScaling::None => Dxgi::DXGI_SCALING_NONE,
+                    },
+                    SurfaceTarget::Visual(_)
+                    | SurfaceTarget::VisualFromWndHandle { .. }
+                    | SurfaceTarget::SwapChainPanel(_)
+                    | SurfaceTarget::SurfaceHandle(_) => Dxgi::DXGI_SCALING_STRETCH,
+                };
                 let desc = Dxgi::DXGI_SWAP_CHAIN_DESC1 {
                     AlphaMode: auxil::dxgi::conv::map_acomposite_alpha_mode(
                         config.composite_alpha_mode,
@@ -1534,7 +1617,7 @@ impl crate::Surface for Surface {
                     },
                     BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     BufferCount: swap_chain_buffer,
-                    Scaling: Dxgi::DXGI_SCALING_STRETCH,
+                    Scaling: scaling,
                     SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     Flags: flags.0 as u32,
                 };
@@ -1585,6 +1668,18 @@ impl crate::Surface for Surface {
                     log::error!("SwapChain creation error: {err}");
                     crate::SurfaceError::Other("swapchain creation")
                 })?;
+
+                if let Some(bg) = *self.background_color.lock() {
+                    let color = Dxgi::DXGI_RGBA {
+                        r: bg[0],
+                        g: bg[1],
+                        b: bg[2],
+                        a: bg[3],
+                    };
+                    if let Err(err) = unsafe { swap_chain1.SetBackgroundColor(&color) } {
+                        log::warn!("IDXGISwapChain1::SetBackgroundColor failed: {err}");
+                    }
+                }
 
                 match &self.target {
                     SurfaceTarget::WndHandle(_) | SurfaceTarget::SurfaceHandle(_) => {}
@@ -1837,10 +1932,11 @@ impl crate::Queue for Queue {
             m => unreachable!("Cannot make surface with present mode {m:?}"),
         };
 
-        profiling::scope!("IDXGISwapchain3::Present");
-        unsafe { sc.raw.Present(interval, flags) }
+        let present_params = Dxgi::DXGI_PRESENT_PARAMETERS::default();
+        profiling::scope!("IDXGISwapchain3::Present1");
+        unsafe { sc.raw.Present1(interval, flags, &present_params) }
             .ok()
-            .into_device_result("Present")?;
+            .into_device_result("Present1")?;
 
         Ok(())
     }
