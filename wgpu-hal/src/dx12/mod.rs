@@ -85,6 +85,7 @@ mod device;
 mod instance;
 mod pipeline_desc;
 mod sampler;
+mod shader_blob_store;
 mod shader_compilation;
 mod suballocation;
 mod view;
@@ -94,6 +95,9 @@ use core::{ffi, fmt, ops::Deref};
 
 use arrayvec::ArrayVec;
 use hashbrown::HashMap;
+pub use shader_blob_store::{
+    DxcOptions, DxcVersion, ShaderBlobRequest, ShaderBlobStore, ShaderCompiler,
+};
 use suballocation::Allocator;
 use wgpu_sync::atomic::AtomicU64;
 use wgpu_sync::{Mutex, RwLock};
@@ -544,6 +548,9 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    /// Neomacs fork: compiled bytecode that outlives the process; see
+    /// [`Device::set_shader_blob_store`].
+    shader_blob_store: std::sync::OnceLock<Arc<dyn ShaderBlobStore>>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }
@@ -1132,7 +1139,17 @@ impl From<&[u8]> for CompiledShader {
     }
 }
 
+impl From<Vec<u8>> for CompiledShader {
+    fn from(bytecode: Vec<u8>) -> Self {
+        Self(Arc::from(bytecode))
+    }
+}
+
 impl CompiledShader {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
         Direct3D12::D3D12_SHADER_BYTECODE {
             pShaderBytecode: self.0.as_ptr().cast(),
