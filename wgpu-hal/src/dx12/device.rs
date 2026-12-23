@@ -227,6 +227,7 @@ impl super::Device {
             mem_allocator,
             compiler_container,
             shader_cache: Default::default(),
+            shader_blob_store: std::sync::OnceLock::new(),
             counters: Default::default(),
             limits: limits.clone(),
         })
@@ -422,14 +423,24 @@ impl super::Device {
             key.shader_model.to_str()
         );
 
-        let compiled_shader = self.compiler_container.compile(
-            self,
-            &key.source,
-            source_name,
-            &key.entry_point,
-            stage_bit,
-            &full_stage,
-        )?;
+        let job = self.compiler_container.job(self);
+        let request = super::ShaderBlobRequest {
+            compiler: job.identity(),
+            target_profile: &full_stage,
+            entry_point: &key.entry_point,
+            source: &key.source,
+        };
+        let store = self.shader_blob_store.get();
+        let compiled_shader = match store.and_then(|store| store.load(&request)) {
+            Some(bytecode) => super::CompiledShader::from(bytecode),
+            None => {
+                let compiled = job.run(&request, source_name, stage_bit)?;
+                if let Some(store) = store {
+                    store.store(&request, compiled.as_bytes());
+                }
+                compiled
+            }
+        };
 
         {
             let mut shader_cache = self.shader_cache.lock();
@@ -450,6 +461,19 @@ impl super::Device {
         }
 
         Ok(compiled_shader)
+    }
+
+    /// Neomacs fork: keep compiled shader bytecode in STORE, across processes.
+    ///
+    /// From now on, before compiling a shader stage the device asks STORE for
+    /// its bytecode, and after compiling it gives STORE the result. Set it
+    /// before creating the pipelines whose compiles it should save. A device
+    /// takes one store; a second call returns its store unused.
+    pub fn set_shader_blob_store(
+        &self,
+        store: Arc<dyn super::ShaderBlobStore>,
+    ) -> Result<(), Arc<dyn super::ShaderBlobStore>> {
+        self.shader_blob_store.set(store)
     }
 
     pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {

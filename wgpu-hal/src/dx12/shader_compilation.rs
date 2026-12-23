@@ -22,6 +22,7 @@ pub(super) struct CompilerFxc {
 
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
+    version: super::DxcVersion,
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
@@ -30,6 +31,7 @@ pub(super) struct CompilerDynamicDxc {
 
 pub(super) struct CompilerStaticDxc {
     max_shader_model: wgt::DxcShaderModel,
+    version: super::DxcVersion,
     compiler: Dxc::IDxcCompiler3,
 }
 
@@ -51,17 +53,11 @@ impl CompilerContainer {
             .map_err(|e| GetContainerError::FailedToLoad("dxcompiler.dll", e))?;
 
         let compiler = dxc.create_instance::<Dxc::IDxcCompiler3>()?;
-
-        let (mut major, mut minor) = (1, 0);
-        // DXC 1.0 didn't support this. If the cast fails assume it is DXC 1.0.
-        if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
-            unsafe {
-                version_info.GetVersion(&mut major, &mut minor).unwrap();
-            }
-        }
+        let version = dxc_version(&compiler);
 
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
-            max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
+            max_shader_model: wgt::DxcShaderModel::from_dxc_version(version.major, version.minor),
+            version,
             compiler,
             _dxc: dxc,
         }))
@@ -82,6 +78,7 @@ impl CompilerContainer {
 
                 Ok(CompilerContainer::StaticDxc(CompilerStaticDxc {
                     max_shader_model: wgt::DxcShaderModel::V6_7,
+                    version: dxc_version(&compiler),
                     compiler,
                 }))
             }
@@ -104,36 +101,130 @@ impl CompilerContainer {
         }
     }
 
-    pub(super) fn compile(
-        &self,
-        device: &super::Device,
-        source: &str,
-        source_name: Option<&CStr>,
-        raw_ep: &str,
-        stage_bit: wgt::ShaderStages,
-        full_stage: &str,
-    ) -> Result<super::CompiledShader, crate::PipelineError> {
+    /// The compile this container runs for DEVICE's shaders, with every
+    /// option derived from the device. [`CompileJob::identity`] and
+    /// [`CompileJob::run`] read the same fields, so a stored blob's request
+    /// always names the options its bytecode was compiled with.
+    pub(super) fn job(&self, device: &super::Device) -> CompileJob<'_> {
         match self {
-            CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
-                device,
-                source,
+            CompilerContainer::Fxc(CompilerFxc { fxc }) => CompileJob::Fxc {
+                fxc,
+                flags: fxc_flags(device),
+            },
+            CompilerContainer::DynamicDxc(CompilerDynamicDxc {
+                version, compiler, ..
+            })
+            | CompilerContainer::StaticDxc(CompilerStaticDxc {
+                version, compiler, ..
+            }) => CompileJob::Dxc {
+                compiler,
+                version: *version,
+                options: dxc_options(device),
+            },
+        }
+    }
+}
+
+/// One device's way of compiling a shader stage: the compiler, and the
+/// options it runs with.
+pub(super) enum CompileJob<'a> {
+    Fxc {
+        fxc: &'a FxcLib,
+        flags: u32,
+    },
+    Dxc {
+        compiler: &'a Dxc::IDxcCompiler3,
+        version: super::DxcVersion,
+        options: super::DxcOptions,
+    },
+}
+
+impl CompileJob<'_> {
+    /// The compiler and options, as a [`super::ShaderBlobStore`] sees them.
+    pub(super) fn identity(&self) -> super::ShaderCompiler {
+        match *self {
+            CompileJob::Fxc { flags, .. } => super::ShaderCompiler::Fxc { flags },
+            CompileJob::Dxc {
+                version, options, ..
+            } => super::ShaderCompiler::Dxc { version, options },
+        }
+    }
+
+    /// Compile REQUEST, whose compiler must be [`Self::identity`].
+    pub(super) fn run(
+        &self,
+        request: &super::ShaderBlobRequest<'_>,
+        source_name: Option<&CStr>,
+        stage_bit: wgt::ShaderStages,
+    ) -> Result<super::CompiledShader, crate::PipelineError> {
+        debug_assert_eq!(request.compiler, self.identity());
+        match *self {
+            CompileJob::Fxc { fxc, flags } => compile_fxc(
+                flags,
+                request.source,
                 source_name,
-                raw_ep,
+                request.entry_point,
                 stage_bit,
-                full_stage,
+                request.target_profile,
                 fxc,
             ),
-            CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
-                device,
-                source,
+            CompileJob::Dxc {
+                compiler, options, ..
+            } => compile_dxc(
+                options,
+                request.source,
                 source_name,
-                raw_ep,
+                request.entry_point,
                 stage_bit,
-                full_stage,
+                request.target_profile,
                 compiler,
             ),
         }
+    }
+}
+
+/// The version `IDxcVersionInfo` reports. DXC 1.0 lacks the interface, so a
+/// failed cast means 1.0.
+fn dxc_version(compiler: &Dxc::IDxcCompiler3) -> super::DxcVersion {
+    let (mut major, mut minor) = (1, 0);
+    if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
+        unsafe {
+            version_info.GetVersion(&mut major, &mut minor).unwrap();
+        }
+    }
+    super::DxcVersion { major, minor }
+}
+
+/// FXC's `D3DCOMPILE_*` flags for DEVICE's shaders.
+fn fxc_flags(device: &super::Device) -> u32 {
+    let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
+    if device
+        .shared
+        .private_caps
+        .instance_flags
+        .contains(wgt::InstanceFlags::DEBUG)
+    {
+        compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
+    }
+    compile_flags
+}
+
+/// DXC's device-dependent options for DEVICE's shaders.
+fn dxc_options(device: &super::Device) -> super::DxcOptions {
+    super::DxcOptions {
+        debug_info: device
+            .shared
+            .private_caps
+            .instance_flags
+            .contains(wgt::InstanceFlags::DEBUG)
+            && !device
+                .shared
+                .private_caps
+                .workarounds
+                .avoid_shader_debug_info,
+        sixteen_bit_types: device
+            .features
+            .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16),
     }
 }
 
@@ -152,7 +243,7 @@ type D3DCompileFn = unsafe extern "system" fn(
 ) -> windows_core::HRESULT;
 
 #[derive(Debug)]
-struct FxcLib {
+pub(super) struct FxcLib {
     // `d3dcompile_fn` points into `_lib`, so `_lib` must be held for as long
     // as we want to keep compiling shaders with FXC.
     _lib: crate::dx12::DynLib,
@@ -220,7 +311,7 @@ impl FxcLib {
 }
 
 fn compile_fxc(
-    device: &super::Device,
+    compile_flags: u32,
     source: &str,
     source_name: Option<&CStr>,
     raw_ep: &str,
@@ -229,15 +320,6 @@ fn compile_fxc(
     fxc: &FxcLib,
 ) -> Result<super::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_fxc");
-    let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
-    if device
-        .shared
-        .private_caps
-        .instance_flags
-        .contains(wgt::InstanceFlags::DEBUG)
-    {
-        compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
-    }
 
     let mut shader_data = None;
     let mut error = None;
@@ -363,7 +445,7 @@ fn as_err_str(blob: &Dxc::IDxcBlobUtf8) -> Result<&str, crate::DeviceError> {
 }
 
 fn compile_dxc(
-    device: &crate::dx12::Device,
+    options: super::DxcOptions,
     source: &str,
     source_name: Option<&CStr>,
     raw_ep: &str,
@@ -396,25 +478,12 @@ fn compile_dxc(
         Dxc::DXC_ARG_ENABLE_STRICTNESS,
     ]);
 
-    if device
-        .shared
-        .private_caps
-        .instance_flags
-        .contains(wgt::InstanceFlags::DEBUG)
-        && !device
-            .shared
-            .private_caps
-            .workarounds
-            .avoid_shader_debug_info
-    {
+    if options.debug_info {
         compile_args.push(Dxc::DXC_ARG_DEBUG);
         compile_args.push(Dxc::DXC_ARG_SKIP_OPTIMIZATIONS);
     }
 
-    if device
-        .features
-        .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16)
-    {
+    if options.sixteen_bit_types {
         compile_args.push(windows::core::w!("-enable-16bit-types"));
     }
 
