@@ -312,7 +312,14 @@ impl super::Instance {
         flags: wgt::InstanceFlags,
     ) -> Result<Vec<&'static CStr>, crate::InstanceError> {
         let instance_extensions = Self::enumerate_instance_extension_properties(entry, None)?;
+        Ok(Self::desired_extensions_in(&instance_extensions, flags))
+    }
 
+    /// [`Self::desired_extensions`], from a list of available extensions.
+    fn desired_extensions_in(
+        instance_extensions: &[vk::ExtensionProperties],
+        flags: wgt::InstanceFlags,
+    ) -> Vec<&'static CStr> {
         // Check our extensions against the available extensions
         let mut extensions: Vec<&'static CStr> = Vec::new();
 
@@ -391,7 +398,7 @@ impl super::Instance {
                 false
             }
         });
-        Ok(extensions)
+        extensions
     }
 
     /// # Safety
@@ -420,6 +427,43 @@ impl super::Instance {
         swapchain_kind: wgt::VulkanSwapchainKind,
         #[cfg_attr(not(windows), allow(unused))] agility_sdk: Option<wgt::Dx12AgilitySDK>,
         drop_callback: Option<crate::DropCallback>,
+    ) -> Result<Self, crate::InstanceError> {
+        unsafe {
+            Self::from_raw_with_drivers(
+                entry,
+                raw_instance,
+                instance_api_version,
+                android_sdk_version,
+                debug_utils_create_info,
+                extensions,
+                flags,
+                memory_budget_thresholds,
+                has_nv_optimus,
+                swapchain_kind,
+                agility_sdk,
+                drop_callback,
+                None,
+            )
+        }
+    }
+
+    /// [`Self::from_raw`] for an instance that loaded only `direct_drivers`,
+    /// which the instance then keeps loaded until it is destroyed.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn from_raw_with_drivers(
+        entry: ash::Entry,
+        raw_instance: ash::Instance,
+        instance_api_version: u32,
+        android_sdk_version: u32,
+        debug_utils_create_info: Option<super::DebugUtilsCreateInfo>,
+        extensions: Vec<&'static CStr>,
+        flags: wgt::InstanceFlags,
+        memory_budget_thresholds: wgt::MemoryBudgetThresholds,
+        has_nv_optimus: bool,
+        swapchain_kind: wgt::VulkanSwapchainKind,
+        #[cfg_attr(not(windows), allow(unused))] agility_sdk: Option<wgt::Dx12AgilitySDK>,
+        drop_callback: Option<crate::DropCallback>,
+        direct_drivers: Option<super::DirectDrivers>,
     ) -> Result<Self, crate::InstanceError> {
         log::debug!("Instance version: 0x{instance_api_version:x}");
 
@@ -494,6 +538,7 @@ impl super::Instance {
                 swapchain_kind,
                 #[cfg(windows)]
                 dxgi_instance,
+                direct_drivers,
             }),
         })
     }
@@ -819,6 +864,32 @@ impl super::Instance {
         desc: &crate::InstanceDescriptor<'_>,
         callback: Option<Box<super::CreateInstanceCallback>>,
     ) -> Result<Self, crate::InstanceError> {
+        unsafe { Self::init_impl(desc, callback, None) }
+    }
+
+    /// [`Self::init`], but the loader loads only `drivers`, through
+    /// `VK_LUNARG_direct_driver_loading` in exclusive mode, and the drivers,
+    /// not the loader, report the available instance extensions. No other
+    /// installed driver is opened.
+    ///
+    /// Fails like [`Self::init`], and also when the loader does not implement
+    /// the extension.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::init`].
+    pub unsafe fn init_with_direct_drivers(
+        desc: &crate::InstanceDescriptor<'_>,
+        drivers: super::DirectDrivers,
+    ) -> Result<Self, crate::InstanceError> {
+        unsafe { Self::init_impl(desc, None, Some(drivers)) }
+    }
+
+    unsafe fn init_impl(
+        desc: &crate::InstanceDescriptor<'_>,
+        callback: Option<Box<super::CreateInstanceCallback>>,
+        direct_drivers: Option<super::DirectDrivers>,
+    ) -> Result<Self, crate::InstanceError> {
         profiling::scope!("Init Vulkan Backend");
 
         let entry = unsafe {
@@ -873,7 +944,15 @@ impl super::Instance {
                 },
             );
 
-        let mut extensions = Self::desired_extensions(&entry, instance_api_version, desc.flags)?;
+        let mut extensions = match &direct_drivers {
+            None => Self::desired_extensions(&entry, instance_api_version, desc.flags)?,
+            Some(drivers) => {
+                let mut extensions =
+                    Self::desired_extensions_in(&drivers.available_extensions()?, desc.flags);
+                extensions.push(ash::lunarg::direct_driver_loading::NAME);
+                extensions
+            }
+        };
         let mut create_info = vk::InstanceCreateInfo::default();
 
         if let Some(callback) = callback {
@@ -1070,6 +1149,16 @@ impl super::Instance {
                 create_info = create_info.push_next(debug_utils_create_info);
             }
 
+            let direct_loading_infos;
+            let mut direct_loading_list;
+            if let Some(drivers) = &direct_drivers {
+                direct_loading_infos = drivers.loading_infos();
+                direct_loading_list = vk::DirectDriverLoadingListLUNARG::default()
+                    .mode(vk::DirectDriverLoadingModeLUNARG::EXCLUSIVE)
+                    .drivers(&direct_loading_infos);
+                create_info = create_info.push_next(&mut direct_loading_list);
+            }
+
             // Enable explicit validation features if available
             let mut validation_features;
             let mut validation_feature_list: ArrayVec<_, 4>;
@@ -1113,7 +1202,7 @@ impl super::Instance {
         let agility_sdk = desc.backend_options.vulkan.agility_sdk.clone();
 
         unsafe {
-            Self::from_raw(
+            Self::from_raw_with_drivers(
                 entry,
                 vk_instance,
                 instance_api_version,
@@ -1126,6 +1215,7 @@ impl super::Instance {
                 swapchain_kind,
                 agility_sdk,
                 None,
+                direct_drivers,
             )
         }
     }
