@@ -29,6 +29,7 @@ mod command;
 pub mod conv;
 mod descriptor;
 mod device;
+mod direct_driver;
 mod drm;
 mod instance;
 pub mod present_timing;
@@ -37,6 +38,7 @@ mod semaphore_list;
 mod swapchain;
 
 pub use adapter::PhysicalDeviceFeatures;
+pub use direct_driver::{DirectDriver, DirectDrivers};
 
 use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
 use core::{borrow::Borrow, ffi::CStr, fmt, marker::PhantomData, mem, num::NonZeroU32};
@@ -178,6 +180,10 @@ pub struct InstanceShared {
     /// It is associated with a `VkInstance` and its children,
     /// except for a `VkPhysicalDevice` and its children.
     instance_api_version: u32,
+    /// The only drivers this instance loaded, when the embedder chose them.
+    /// Declared after `raw`: `Drop` destroys the instance before the driver
+    /// libraries close.
+    direct_drivers: Option<DirectDrivers>,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -197,6 +203,7 @@ impl fmt::Debug for InstanceShared {
             has_nv_optimus,
             android_sdk_version,
             instance_api_version,
+            direct_drivers,
             drop_guard: _,
         } = self;
         f.debug_struct("InstanceShared")
@@ -206,6 +213,7 @@ impl fmt::Debug for InstanceShared {
             .field("has_nv_optimus", has_nv_optimus)
             .field("android_sdk_version", android_sdk_version)
             .field("instance_api_version", instance_api_version)
+            .field("direct_drivers", direct_drivers)
             .finish_non_exhaustive()
     }
 }
@@ -257,7 +265,11 @@ impl Surface {
     /// VK_KHR_present_id2/presentId2 enabled. The caller must verify both
     /// capabilities for this surface before enabling this option.
     pub unsafe fn set_present_timing_ext_enabled(&self, enabled: bool) -> bool {
-        let Some(native) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() else {
+        let Some(native) = self
+            .inner
+            .as_any()
+            .downcast_ref::<swapchain::NativeSurface>()
+        else {
             return false;
         };
         native.set_present_timing_ext_enabled(enabled);
@@ -266,9 +278,15 @@ impl Surface {
 
     /// Whether the currently configured native swapchain opted into EXT timing.
     pub fn present_timing_ext_enabled(&self) -> bool {
-        self.swapchain.read().as_ref().and_then(|swapchain|
-            swapchain.as_any().downcast_ref::<swapchain::NativeSwapchain>()
-        ).is_some_and(|native| native.present_timing_ext_enabled())
+        self.swapchain
+            .read()
+            .as_ref()
+            .and_then(|swapchain| {
+                swapchain
+                    .as_any()
+                    .downcast_ref::<swapchain::NativeSwapchain>()
+            })
+            .is_some_and(|native| native.present_timing_ext_enabled())
     }
 
     /// Attach one EXT timing request and its KHR present ID to the next actual
@@ -286,8 +304,12 @@ impl Surface {
     ) -> bool {
         let mut swapchain = self.swapchain.write();
         let Some(native) = swapchain.as_mut().and_then(|swapchain| {
-            swapchain.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>()
-        }) else { return false };
+            swapchain
+                .as_any_mut()
+                .downcast_mut::<swapchain::NativeSwapchain>()
+        }) else {
+            return false;
+        };
         native.set_next_present_timing_ext(request)
     }
 
